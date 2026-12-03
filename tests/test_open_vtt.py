@@ -220,5 +220,10 @@ class OpenVttMediaTests(unittest.TestCase):
         pyav_check.assert_called_once_with(Path("sample.mp4"))
 
 
+class OpenVttServerTests(unittest.TestCase):
+    def test_server_allows_immediate_address_reuse(self):
+        self.assertTrue(open_vtt.OpenVTTTCPServer.allow_reuse_address)
+
+
 if __name__ == "__main__":
     unittest.main()

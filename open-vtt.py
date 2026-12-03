@@ -498,6 +498,12 @@ class OpenVTTHandler(http.server.SimpleHTTPRequestHandler):
         return super().translate_path(path)
 
 
+class OpenVTTTCPServer(socketserver.TCPServer):
+    """HTTP server that can rebind immediately after a normal service stop."""
+
+    allow_reuse_address = True
+
+
 def cmd_serve(port: int = 8000):
     """Serve player.html with dynamic file lists."""
     # Check player.html exists
@@ -517,7 +523,7 @@ def cmd_serve(port: int = 8000):
     log_info(f"Serving at http://localhost:{port}")
     log_info("Press Ctrl+C to stop\n")
     
-    with socketserver.TCPServer(("", port), OpenVTTHandler) as httpd:
+    with OpenVTTTCPServer(("", port), OpenVTTHandler) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
