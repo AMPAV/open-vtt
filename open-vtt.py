@@ -24,6 +24,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 # =============================================================================
 # CONSTANTS & CONFIG
@@ -31,6 +32,7 @@ from typing import Optional, Tuple
 
 APP_NAME = "🔆 open-vtt"
 VERSION = "1.0.0"
+DEFAULT_SERVER_HOST = "127.0.0.1"
 BASE_DIR = Path(__file__).resolve().parent
 # Default media dir if running from ./open-vtt/
 # We try to look one level up -> media
@@ -457,45 +459,107 @@ def cmd_check():
 # SERVE MODE
 # =============================================================================
 
-class OpenVTTHandler(http.server.SimpleHTTPRequestHandler):
-    """Custom HTTP handler with /api/files endpoint."""
-    
-    def do_GET(self):
-        if self.path == "/":
-            self.path = "/player.html"
-            
-        super().do_GET()
-    
+def get_player_config():
+    """Return only browser-facing configuration, excluding Gemini settings."""
+    return {"cloud-bucket": CONFIG.get("cloud-bucket", {})}
 
-    
+
+def get_configured_media_paths():
+    """Return media paths explicitly listed for the built-in player."""
+    bucket = CONFIG.get("cloud-bucket", {})
+    paths = set()
+    for key in ("video", "vtt"):
+        values = bucket.get(key, [])
+        if isinstance(values, list):
+            paths.update(value for value in values if isinstance(value, str))
+    return paths
+
+
+def resolve_player_path(request_target, base_dir=BASE_DIR, media_dir=None,
+                        allowed_media=None):
+    """Resolve an allowlisted player request without escaping the media root."""
+    request_path = unquote(urlsplit(request_target).path)
+    static_files = {
+        "/": base_dir / "player.html",
+        "/player.html": base_dir / "player.html",
+        "/player.js": base_dir / "player.js",
+    }
+    if request_path in static_files:
+        return static_files[request_path]
+
+    if request_path.startswith("/media/"):
+        relative_path = request_path[len("/media/"):]
+    elif request_path.startswith("/") and request_path.count("/") == 1:
+        # Preserve the upstream root-level media URLs used when localPath is empty.
+        relative_path = request_path[1:]
+    else:
+        return None
+
+    if not relative_path:
+        return None
+
+    if allowed_media is None:
+        allowed_media = get_configured_media_paths()
+    if relative_path not in allowed_media:
+        return None
+
+    try:
+        media_root = Path(media_dir if media_dir is not None else MEDIA_DIR).resolve()
+        candidate = (media_root / relative_path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    try:
+        candidate.relative_to(media_root)
+    except ValueError:
+        return None
+
+    return candidate if candidate.is_file() else None
+
+
+class OpenVTTHandler(http.server.SimpleHTTPRequestHandler):
+    """Serve only the player, its browser config, and configured media files."""
+
+    def _is_player_config_request(self):
+        return unquote(urlsplit(self.path).path) == "/config.json"
+
+    def _send_player_config(self, include_body):
+        payload = json.dumps(get_player_config()).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if include_body:
+            self.wfile.write(payload)
+
+    def do_GET(self):
+        if self._is_player_config_request():
+            self._send_player_config(include_body=True)
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        if self._is_player_config_request():
+            self._send_player_config(include_body=False)
+            return
+        super().do_HEAD()
+
     def log_message(self, format, *args):
         # Quieter logging
-        # args[0] might be status code (int) not string, ignore if so or convert
-        if len(args) > 0 and isinstance(args[0], str) and "/api/files" in args[0]:
-            return
-        
         # Default logging format matching SimpleHTTPRequestHandler
         log_info(f"[serve] {format % args}")
-            
-    def translate_path(self, path):
-        """Custom path translation to serve media files."""
-        from urllib.parse import unquote
-        path = unquote(path)  # Decode %20 -> space, etc.
-        
-        # If user requests /media/filename.mp4, serve it from MEDIA_DIR
-        if path.startswith("/media/"):
-            rest = path.replace("/media/", "")
-            return str(MEDIA_DIR / rest)
-        
-        # If user requests a video file directly at root (for backward compat or simple names)
-        # Check if it exists in media dir
-        path_clean = path.lstrip('/')
-        media_path = MEDIA_DIR / path_clean
-        if media_path.exists() and not path_clean.endswith(".html"):
-             return str(media_path)
 
-        # Otherwise rely on default SimpleHTTPRequestHandler (serves CWD = BASE_DIR usually)
-        return super().translate_path(path)
+    def translate_path(self, path):
+        """Map a request to an allowlisted file or a guaranteed-missing path."""
+        resolved = resolve_player_path(path)
+        if resolved is not None:
+            return str(resolved)
+        return str(BASE_DIR / ".open-vtt-not-found")
+
+    def list_directory(self, path):
+        """Disable directory listings even if a future route resolves to one."""
+        self.send_error(404, "File not found")
+        return None
 
 
 class OpenVTTTCPServer(socketserver.TCPServer):
@@ -504,8 +568,8 @@ class OpenVTTTCPServer(socketserver.TCPServer):
     allow_reuse_address = True
 
 
-def cmd_serve(port: int = 8000):
-    """Serve player.html with dynamic file lists."""
+def cmd_serve(port: int = 8000, host: str = DEFAULT_SERVER_HOST):
+    """Serve the player on a loopback address unless a host is explicit."""
     # Check player.html exists
     if not (BASE_DIR / "player.html").exists():
         log_error("player.html not found in open-vtt directory")
@@ -520,10 +584,10 @@ def cmd_serve(port: int = 8000):
     
     print(f"\n{APP_NAME} Server\n" + "=" * 40)
     log_info(f"Found {len(videos)} video(s) and {len(vtts)} VTT file(s)")
-    log_info(f"Serving at http://localhost:{port}")
+    log_info(f"Serving at http://{host}:{port}")
     log_info("Press Ctrl+C to stop\n")
-    
-    with OpenVTTTCPServer(("", port), OpenVTTHandler) as httpd:
+
+    with OpenVTTTCPServer((host, port), OpenVTTHandler) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
@@ -1267,6 +1331,7 @@ def main():
 Examples:
   python open-vtt.py --serve              Serve player.html
   python open-vtt.py --serve --port 3000  Serve on port 3000
+  python open-vtt.py --serve --host HOST  Bind to an explicit host
   python open-vtt.py --check              Check dependencies
   python open-vtt.py --convert video.mp4  Convert video to VTT
   python open-vtt.py --test               Run unit tests
@@ -1277,6 +1342,8 @@ Examples:
                         help="Serve player.html with dynamic file lists")
     parser.add_argument("--port", type=int, default=8000,
                         help="Port for serve mode (default: 8000)")
+    parser.add_argument("--host", default=DEFAULT_SERVER_HOST,
+                        help="Host for serve mode (default: 127.0.0.1)")
     parser.add_argument("--check", action="store_true",
                         help="Check system dependencies")
     parser.add_argument("--convert", metavar="VIDEO",
@@ -1301,7 +1368,7 @@ Examples:
     elif args.convert:
         cmd_convert(args.convert, args.output_vtt)
     elif args.serve:
-        cmd_serve(args.port)
+        cmd_serve(args.port, args.host)
 
 
 if __name__ == "__main__":

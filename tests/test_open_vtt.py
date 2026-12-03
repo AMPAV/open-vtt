@@ -224,6 +224,132 @@ class OpenVttServerTests(unittest.TestCase):
     def test_server_allows_immediate_address_reuse(self):
         self.assertTrue(open_vtt.OpenVTTTCPServer.allow_reuse_address)
 
+    def test_player_routes_allow_only_static_assets_and_configured_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_dir = root / "app"
+            media_dir = root / "media"
+            base_dir.mkdir()
+            media_dir.mkdir()
+            player = base_dir / "player.html"
+            script = base_dir / "player.js"
+            source = base_dir / "open-vtt.py"
+            configured_media = media_dir / "Test Video.mp4"
+            unconfigured_media = media_dir / "private.mp4"
+            for path in (player, script, source, configured_media, unconfigured_media):
+                path.write_text("test", encoding="utf-8")
+
+            kwargs = {
+                "base_dir": base_dir,
+                "media_dir": media_dir,
+                "allowed_media": {"Test Video.mp4"},
+            }
+            self.assertEqual(open_vtt.resolve_player_path("/", **kwargs), player)
+            self.assertEqual(
+                open_vtt.resolve_player_path("/player.js?v=1", **kwargs), script
+            )
+            self.assertEqual(
+                open_vtt.resolve_player_path("/media/Test%20Video.mp4", **kwargs),
+                configured_media,
+            )
+            self.assertEqual(
+                open_vtt.resolve_player_path("/Test%20Video.mp4", **kwargs),
+                configured_media,
+            )
+            self.assertIsNone(
+                open_vtt.resolve_player_path("/open-vtt.py", **kwargs)
+            )
+            self.assertIsNone(
+                open_vtt.resolve_player_path("/media/private.mp4", **kwargs)
+            )
+            self.assertIsNone(open_vtt.resolve_player_path("/media/", **kwargs))
+
+    def test_player_routes_reject_path_traversal_and_escaping_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_dir = root / "app"
+            media_dir = root / "media"
+            base_dir.mkdir()
+            media_dir.mkdir()
+            secret = root / "secret.txt"
+            secret.write_text("secret", encoding="utf-8")
+
+            kwargs = {
+                "base_dir": base_dir,
+                "media_dir": media_dir,
+                "allowed_media": {
+                    "../secret.txt",
+                    "secret-link.txt",
+                    "invalid\x00name",
+                },
+            }
+            self.assertIsNone(
+                open_vtt.resolve_player_path("/media/../secret.txt", **kwargs)
+            )
+            self.assertIsNone(
+                open_vtt.resolve_player_path(
+                    "/media/%2e%2e%2fsecret.txt", **kwargs
+                )
+            )
+            self.assertIsNone(
+                open_vtt.resolve_player_path(
+                    "/media/invalid%00name", **kwargs
+                )
+            )
+
+            link = media_dir / "secret-link.txt"
+            try:
+                link.symlink_to(secret)
+            except OSError as error:
+                self.skipTest(f"Symlinks unavailable: {error}")
+            self.assertIsNone(
+                open_vtt.resolve_player_path("/media/secret-link.txt", **kwargs)
+            )
+
+    def test_player_config_excludes_backend_configuration(self):
+        cloud_bucket = {
+            "local": True,
+            "video": ["sample.mp4"],
+            "vtt": ["sample.vtt"],
+        }
+        with mock.patch.dict(
+            open_vtt.CONFIG,
+            {"cloud-bucket": cloud_bucket, "gemini": {"project": "private"}},
+            clear=True,
+        ):
+            player_config = open_vtt.get_player_config()
+
+        self.assertEqual(player_config, {"cloud-bucket": cloud_bucket})
+        self.assertNotIn("gemini", player_config)
+
+    def test_server_binds_to_loopback_by_default(self):
+        server_context = mock.MagicMock()
+        server_context.__enter__.return_value.serve_forever.side_effect = (
+            KeyboardInterrupt
+        )
+        with mock.patch.object(
+            open_vtt, "OpenVTTTCPServer", return_value=server_context
+        ) as server_class:
+            open_vtt.cmd_serve(port=8105)
+
+        server_class.assert_called_once_with(
+            ("127.0.0.1", 8105), open_vtt.OpenVTTHandler
+        )
+
+    def test_server_accepts_explicit_host(self):
+        server_context = mock.MagicMock()
+        server_context.__enter__.return_value.serve_forever.side_effect = (
+            KeyboardInterrupt
+        )
+        with mock.patch.object(
+            open_vtt, "OpenVTTTCPServer", return_value=server_context
+        ) as server_class:
+            open_vtt.cmd_serve(port=8105, host="192.0.2.10")
+
+        server_class.assert_called_once_with(
+            ("192.0.2.10", 8105), open_vtt.OpenVTTHandler
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
