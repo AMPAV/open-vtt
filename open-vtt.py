@@ -529,9 +529,6 @@ def validate_basic_auth_header(header, credentials):
     return username_matches and password_matches
 
 
-LOCAL_VIDEO_EXTENSIONS = {".m4v", ".mov", ".mp4", ".ogv", ".webm"}
-
-
 def local_player_location(local_path, media_dir):
     """Map the browser's local URL prefix to a directory inside the media root."""
     try:
@@ -556,16 +553,15 @@ def local_player_location(local_path, media_dir):
 
 def local_player_media_kind(path):
     """Classify a visible, regular local media file for listing and serving."""
-    extension = path.suffix.lower()
-    if extension == ".vtt":
-        kind = "vtt"
-    elif extension in LOCAL_VIDEO_EXTENSIONS:
-        kind = "video"
-    else:
+    if path.name.startswith(".") or path.is_symlink() or not path.is_file():
         return None
+    if path.suffix.lower() == ".vtt":
+        return "vtt"
 
-    if not path.name.startswith(".") and not path.is_symlink() and path.is_file():
-        return kind
+    mime_type, encoding = mimetypes.guess_type(path.name)
+    if not encoding and mime_type and mime_type.startswith(("audio/", "video/")):
+        # The player config uses the legacy "video" key for all playable media.
+        return "video"
     return None
 
 
