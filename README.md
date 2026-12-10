@@ -59,19 +59,29 @@ Vertex AI workflow authenticated with Google Application Default Credentials
    .venv/bin/python open-vtt.py --serve --port 8000
    ```
 
-   The built-in player server binds to `127.0.0.1` by default and does not
-   provide authentication or TLS. For individual remote testing, keep the
-   loopback default and create an SSH tunnel:
+   The built-in player server binds to `127.0.0.1` by default. For individual
+   remote testing, keep the loopback default and create an SSH tunnel:
 
    ```bash
    ssh -L 8000:127.0.0.1:8000 USER@SERVER
    ```
 
-   Then open `http://127.0.0.1:8000`. If shared access is required, place an
-   authenticated TLS reverse proxy in front of the loopback-bound server. The
-   optional `--host` argument changes the bind address, but it does not add
-   access control; do not expose the built-in server directly to an untrusted
-   network.
+   Then open `http://127.0.0.1:8000`.
+
+   For temporary shared testing on a trusted network, configure a dedicated
+   Basic Auth credential and bind explicitly to a network interface:
+
+   ```bash
+   export OPEN_VTT_BASIC_AUTH_USERNAME=YOUR_TEST_USERNAME
+   export OPEN_VTT_BASIC_AUTH_PASSWORD=YOUR_TEST_PASSWORD
+   .venv/bin/python open-vtt.py --serve --host 0.0.0.0 --port 8000
+   ```
+
+   The browser displays its native login prompt; the player UI does not change.
+   Open-VTT refuses a non-loopback bind unless both credentials are configured.
+   Basic Auth does not encrypt HTTP traffic, so use a dedicated, non-reused
+   credential only on a trusted network. For broader or production access, use
+   an authenticated TLS reverse proxy instead.
 
    The first file without embedded subtitles downloads Whisper's approximately
    139 MB `base` model into the service user's cache. The server therefore

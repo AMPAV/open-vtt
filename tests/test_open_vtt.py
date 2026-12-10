@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import os
 from pathlib import Path
@@ -322,12 +323,89 @@ class OpenVttServerTests(unittest.TestCase):
         self.assertEqual(player_config, {"cloud-bucket": cloud_bucket})
         self.assertNotIn("gemini", player_config)
 
+    def test_basic_auth_header_validation(self):
+        credentials = ("openvtt-test", "test-password")
+        valid_token = base64.b64encode(
+            b"openvtt-test:test-password"
+        ).decode("ascii")
+        wrong_token = base64.b64encode(
+            b"openvtt-test:wrong-password"
+        ).decode("ascii")
+
+        self.assertTrue(
+            open_vtt.validate_basic_auth_header(
+                f"Basic {valid_token}", credentials
+            )
+        )
+        self.assertTrue(open_vtt.validate_basic_auth_header(None, None))
+        for header in (
+            None,
+            "Bearer token",
+            "Basic not-base64!",
+            f"Basic {wrong_token}",
+            "Basic " + base64.b64encode(b"missing-colon").decode("ascii"),
+        ):
+            with self.subTest(header=header):
+                self.assertFalse(
+                    open_vtt.validate_basic_auth_header(header, credentials)
+                )
+
+    def test_handler_challenges_missing_credentials(self):
+        handler = object.__new__(open_vtt.OpenVTTHandler)
+        handler.headers = {}
+        handler.send_response = mock.Mock()
+        handler.send_header = mock.Mock()
+        handler.end_headers = mock.Mock()
+        with mock.patch.dict(
+            os.environ,
+            {
+                open_vtt.BASIC_AUTH_USERNAME_ENV: "openvtt-test",
+                open_vtt.BASIC_AUTH_PASSWORD_ENV: "test-password",
+            },
+            clear=True,
+        ):
+            authorized = handler._authorize_request()
+
+        self.assertFalse(authorized)
+        handler.send_response.assert_called_once_with(401)
+        handler.send_header.assert_any_call(
+            "WWW-Authenticate", 'Basic realm="Open-VTT", charset="UTF-8"'
+        )
+        handler.end_headers.assert_called_once_with()
+
+    def test_server_access_requires_complete_auth_for_non_loopback(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(open_vtt.validate_server_access("127.0.0.1"))
+            with self.assertRaisesRegex(ValueError, "credentials are required"):
+                open_vtt.validate_server_access("0.0.0.0")
+
+        with mock.patch.dict(
+            os.environ,
+            {open_vtt.BASIC_AUTH_USERNAME_ENV: "openvtt-test"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "must both be non-empty"):
+                open_vtt.validate_server_access("127.0.0.1")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                open_vtt.BASIC_AUTH_USERNAME_ENV: "openvtt-test",
+                open_vtt.BASIC_AUTH_PASSWORD_ENV: "test-password",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                open_vtt.validate_server_access("0.0.0.0"),
+                ("openvtt-test", "test-password"),
+            )
+
     def test_server_binds_to_loopback_by_default(self):
         server_context = mock.MagicMock()
         server_context.__enter__.return_value.serve_forever.side_effect = (
             KeyboardInterrupt
         )
-        with mock.patch.object(
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
             open_vtt, "OpenVTTTCPServer", return_value=server_context
         ) as server_class:
             open_vtt.cmd_serve(port=8105)
@@ -341,7 +419,14 @@ class OpenVttServerTests(unittest.TestCase):
         server_context.__enter__.return_value.serve_forever.side_effect = (
             KeyboardInterrupt
         )
-        with mock.patch.object(
+        with mock.patch.dict(
+            os.environ,
+            {
+                open_vtt.BASIC_AUTH_USERNAME_ENV: "openvtt-test",
+                open_vtt.BASIC_AUTH_PASSWORD_ENV: "test-password",
+            },
+            clear=True,
+        ), mock.patch.object(
             open_vtt, "OpenVTTTCPServer", return_value=server_context
         ) as server_class:
             open_vtt.cmd_serve(port=8105, host="192.0.2.10")

@@ -9,8 +9,12 @@ Usage:
 """
 
 import argparse
+import base64
+import binascii
 import datetime
+import hmac
 import http.server
+import ipaddress
 import json
 import mimetypes
 import os
@@ -33,6 +37,8 @@ from urllib.parse import unquote, urlsplit
 APP_NAME = "🔆 open-vtt"
 VERSION = "1.0.0"
 DEFAULT_SERVER_HOST = "127.0.0.1"
+BASIC_AUTH_USERNAME_ENV = "OPEN_VTT_BASIC_AUTH_USERNAME"
+BASIC_AUTH_PASSWORD_ENV = "OPEN_VTT_BASIC_AUTH_PASSWORD"
 BASE_DIR = Path(__file__).resolve().parent
 # Default media dir if running from ./open-vtt/
 # We try to look one level up -> media
@@ -459,6 +465,70 @@ def cmd_check():
 # SERVE MODE
 # =============================================================================
 
+def get_basic_auth_credentials():
+    """Return configured Basic Auth credentials or None when auth is disabled."""
+    username = os.environ.get(BASIC_AUTH_USERNAME_ENV)
+    password = os.environ.get(BASIC_AUTH_PASSWORD_ENV)
+    if username is None and password is None:
+        return None
+    if not username or not password:
+        raise ValueError(
+            f"{BASIC_AUTH_USERNAME_ENV} and {BASIC_AUTH_PASSWORD_ENV} "
+            "must both be non-empty"
+        )
+    if ":" in username:
+        raise ValueError(f"{BASIC_AUTH_USERNAME_ENV} cannot contain ':'")
+    return username, password
+
+
+def is_loopback_host(host):
+    """Return whether a bind host represents a loopback interface."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_server_access(host):
+    """Validate authentication before allowing a player-server bind."""
+    credentials = get_basic_auth_credentials()
+    if not is_loopback_host(host) and credentials is None:
+        raise ValueError(
+            "Basic Auth credentials are required for a non-loopback bind"
+        )
+    return credentials
+
+
+def validate_basic_auth_header(header, credentials):
+    """Validate a Basic Authorization header against configured credentials."""
+    if credentials is None:
+        return True
+    if not header:
+        return False
+
+    try:
+        scheme, encoded = header.split(None, 1)
+        if scheme.casefold() != "basic":
+            return False
+        decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+        supplied_username, separator, supplied_password = decoded.partition(":")
+        if not separator:
+            return False
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return False
+
+    expected_username, expected_password = credentials
+    username_matches = hmac.compare_digest(
+        supplied_username.encode("utf-8"), expected_username.encode("utf-8")
+    )
+    password_matches = hmac.compare_digest(
+        supplied_password.encode("utf-8"), expected_password.encode("utf-8")
+    )
+    return username_matches and password_matches
+
+
 def get_player_config():
     """Return only browser-facing configuration, excluding Gemini settings."""
     return {"cloud-bucket": CONFIG.get("cloud-bucket", {})}
@@ -519,6 +589,28 @@ def resolve_player_path(request_target, base_dir=BASE_DIR, media_dir=None,
 class OpenVTTHandler(http.server.SimpleHTTPRequestHandler):
     """Serve only the player, its browser config, and configured media files."""
 
+    def _authorize_request(self):
+        """Allow the request or send a browser-compatible auth challenge."""
+        try:
+            credentials = get_basic_auth_credentials()
+        except ValueError:
+            self.send_error(500, "Server authentication is misconfigured")
+            return False
+
+        if validate_basic_auth_header(
+            self.headers.get("Authorization"), credentials
+        ):
+            return True
+
+        self.send_response(401)
+        self.send_header(
+            "WWW-Authenticate", 'Basic realm="Open-VTT", charset="UTF-8"'
+        )
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        return False
+
     def _is_player_config_request(self):
         return unquote(urlsplit(self.path).path) == "/config.json"
 
@@ -533,12 +625,16 @@ class OpenVTTHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(payload)
 
     def do_GET(self):
+        if not self._authorize_request():
+            return
         if self._is_player_config_request():
             self._send_player_config(include_body=True)
             return
         super().do_GET()
 
     def do_HEAD(self):
+        if not self._authorize_request():
+            return
         if self._is_player_config_request():
             self._send_player_config(include_body=False)
             return
@@ -570,6 +666,12 @@ class OpenVTTTCPServer(socketserver.TCPServer):
 
 def cmd_serve(port: int = 8000, host: str = DEFAULT_SERVER_HOST):
     """Serve the player on a loopback address unless a host is explicit."""
+    try:
+        credentials = validate_server_access(host)
+    except ValueError as error:
+        log_error(str(error))
+        sys.exit(1)
+
     # Check player.html exists
     if not (BASE_DIR / "player.html").exists():
         log_error("player.html not found in open-vtt directory")
@@ -585,6 +687,9 @@ def cmd_serve(port: int = 8000, host: str = DEFAULT_SERVER_HOST):
     print(f"\n{APP_NAME} Server\n" + "=" * 40)
     log_info(f"Found {len(videos)} video(s) and {len(vtts)} VTT file(s)")
     log_info(f"Serving at http://{host}:{port}")
+    log_info(
+        "Basic authentication: " + ("enabled" if credentials else "disabled")
+    )
     log_info("Press Ctrl+C to stop\n")
 
     with OpenVTTTCPServer((host, port), OpenVTTHandler) as httpd:
