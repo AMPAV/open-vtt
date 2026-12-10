@@ -28,7 +28,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 # =============================================================================
 # CONSTANTS & CONFIG
@@ -529,9 +529,61 @@ def validate_basic_auth_header(header, credentials):
     return username_matches and password_matches
 
 
+LOCAL_VIDEO_EXTENSIONS = {".m4v", ".mov", ".mp4", ".ogv", ".webm"}
+
+
+def local_player_location(local_path, media_dir):
+    """Map the browser's local URL prefix to a directory inside the media root."""
+    try:
+        url = urlsplit(urljoin("/", local_path or "/"))
+        if url.scheme or url.netloc or url.query or url.fragment:
+            return None
+        prefix = unquote(url.path).rstrip("/") + "/"
+        if prefix != "/" and not prefix.startswith("/media/"):
+            return None
+
+        root = Path(media_dir).resolve()
+        subdir = prefix.removeprefix("/media/").strip("/")
+        directory = (root / subdir).resolve()
+        if directory.is_relative_to(root):
+            return prefix, directory
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def local_player_media_kind(path):
+    """Classify a visible, regular local media file for listing and serving."""
+    extension = path.suffix.lower()
+    if extension == ".vtt":
+        kind = "vtt"
+    elif extension in LOCAL_VIDEO_EXTENSIONS:
+        kind = "video"
+    else:
+        return None
+
+    if not path.name.startswith(".") and not path.is_symlink() and path.is_file():
+        return kind
+    return None
+
+
 def get_player_config():
-    """Return only browser-facing configuration, excluding Gemini settings."""
-    return {"cloud-bucket": CONFIG.get("cloud-bucket", {})}
+    """Return browser configuration with a fresh file list in local mode."""
+    bucket = CONFIG.get("cloud-bucket", {}).copy()
+    if bucket.get("local"):
+        bucket.update(video=[], vtt=[])
+        location = local_player_location(bucket.get("localPath"), MEDIA_DIR)
+        if location is not None:
+            prefix, directory = location
+            bucket["localPath"] = quote(prefix.rstrip("/"))
+            try:
+                for path in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
+                    if kind := local_player_media_kind(path):
+                        bucket[kind].append(path.name)
+            except OSError:
+                # A missing or inaccessible directory has no playable files.
+                pass
+    return {"cloud-bucket": bucket}
 
 
 def get_configured_media_paths():
@@ -557,6 +609,26 @@ def resolve_player_path(request_target, base_dir=BASE_DIR, media_dir=None,
     if request_path in static_files:
         return static_files[request_path]
 
+    media_dir = MEDIA_DIR if media_dir is None else media_dir
+    bucket = CONFIG.get("cloud-bucket", {})
+    if allowed_media is None and bucket.get("local"):
+        location = local_player_location(bucket.get("localPath"), media_dir)
+        if location is None:
+            return None
+        prefix, directory = location
+        if not request_path.startswith(prefix):
+            return None
+        filename = request_path[len(prefix):]
+        if not filename or Path(filename).name != filename:
+            return None
+        candidate = directory / filename
+        try:
+            if local_player_media_kind(candidate) and candidate.resolve().parent == directory:
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
     if request_path.startswith("/media/"):
         relative_path = request_path[len("/media/"):]
     elif request_path.startswith("/") and request_path.count("/") == 1:
@@ -574,7 +646,7 @@ def resolve_player_path(request_target, base_dir=BASE_DIR, media_dir=None,
         return None
 
     try:
-        media_root = Path(media_dir if media_dir is not None else MEDIA_DIR).resolve()
+        media_root = Path(media_dir).resolve()
         candidate = (media_root / relative_path).resolve()
     except (OSError, RuntimeError, ValueError):
         return None
@@ -587,7 +659,7 @@ def resolve_player_path(request_target, base_dir=BASE_DIR, media_dir=None,
 
 
 class OpenVTTHandler(http.server.SimpleHTTPRequestHandler):
-    """Serve only the player, its browser config, and configured media files."""
+    """Serve the player, its browser config, and eligible media files."""
 
     def _authorize_request(self):
         """Allow the request or send a browser-compatible auth challenge."""
@@ -680,12 +752,7 @@ def cmd_serve(port: int = 8000, host: str = DEFAULT_SERVER_HOST):
     # Switch to open-vtt directory so we can serve player.html easily
     os.chdir(BASE_DIR)
 
-    # Count files
-    videos = list(MEDIA_DIR.glob("*.mp4"))
-    vtts = list(MEDIA_DIR.glob("*.vtt"))
-    
     print(f"\n{APP_NAME} Server\n" + "=" * 40)
-    log_info(f"Found {len(videos)} video(s) and {len(vtts)} VTT file(s)")
     log_info(f"Serving at http://{host}:{port}")
     log_info(
         "Basic authentication: " + ("enabled" if credentials else "disabled")

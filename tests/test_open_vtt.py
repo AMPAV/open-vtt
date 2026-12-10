@@ -309,7 +309,7 @@ class OpenVttServerTests(unittest.TestCase):
 
     def test_player_config_excludes_backend_configuration(self):
         cloud_bucket = {
-            "local": True,
+            "local": False,
             "video": ["sample.mp4"],
             "vtt": ["sample.vtt"],
         }
@@ -322,6 +322,72 @@ class OpenVttServerTests(unittest.TestCase):
 
         self.assertEqual(player_config, {"cloud-bucket": cloud_bucket})
         self.assertNotIn("gemini", player_config)
+
+    def test_local_player_discovers_and_serves_only_files_in_selected_folder(self):
+        bucket = {"local": True, "localPath": "media/test", "video": ["old.mp4"]}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            open_vtt.CONFIG, {"cloud-bucket": bucket}
+        ), mock.patch.object(open_vtt, "MEDIA_DIR", Path(tmp)):
+            media_root = Path(tmp)
+            test_dir = media_root / "test"
+            test_dir.mkdir()
+            (test_dir / "nested.mp4").mkdir()
+            (media_root / "outside.mp4").touch()
+            for name in ("Z Clip.MP4", "a.webm", "captions.vtt", "debug.log", ".hidden.mp4"):
+                (test_dir / name).touch()
+
+            listed = open_vtt.get_player_config()["cloud-bucket"]
+            self.assertEqual(listed["localPath"], "/media/test")
+            self.assertEqual(listed["video"], ["a.webm", "Z Clip.MP4"])
+            self.assertEqual(listed["vtt"], ["captions.vtt"])
+            self.assertEqual(bucket["video"], ["old.mp4"])
+            self.assertEqual(
+                open_vtt.resolve_player_path("/media/test/Z%20Clip.MP4"),
+                test_dir / "Z Clip.MP4",
+            )
+            for url in ("/media/outside.mp4", "/media/test/debug.log",
+                        "/media/test/nested.mp4", "/media/test/.hidden.mp4"):
+                with self.subTest(url=url):
+                    self.assertIsNone(open_vtt.resolve_player_path(url))
+
+            (test_dir / "captions.vtt").unlink()
+            (test_dir / "new.vtt").touch()
+            self.assertEqual(
+                open_vtt.get_player_config()["cloud-bucket"]["vtt"], ["new.vtt"]
+            )
+            self.assertIsNone(open_vtt.resolve_player_path("/media/test/captions.vtt"))
+            self.assertEqual(
+                open_vtt.resolve_player_path("/media/test/new.vtt"), test_dir / "new.vtt"
+            )
+
+    def test_local_player_excludes_symlinks_and_missing_folders(self):
+        bucket = {"local": True, "localPath": "../media/test"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            open_vtt.CONFIG, {"cloud-bucket": bucket}
+        ):
+            root = Path(tmp)
+            media_root = root / "media"
+            test_dir = media_root / "test"
+            test_dir.mkdir(parents=True)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "sample.mp4").touch()
+            try:
+                (test_dir / "linked.mp4").symlink_to(outside / "sample.mp4")
+                (media_root / "linked").symlink_to(outside, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"Symlinks unavailable: {error}")
+
+            with mock.patch.object(open_vtt, "MEDIA_DIR", media_root):
+                self.assertIsNone(open_vtt.resolve_player_path("/media/test/linked.mp4"))
+                self.assertEqual(open_vtt.get_player_config()["cloud-bucket"]["video"], [])
+                for folder in ("linked", "missing"):
+                    with self.subTest(folder=folder):
+                        bucket["localPath"] = f"media/{folder}"
+                        self.assertEqual(open_vtt.get_player_config()["cloud-bucket"]["video"], [])
+                        self.assertIsNone(
+                            open_vtt.resolve_player_path(f"/media/{folder}/sample.mp4")
+                        )
 
     def test_basic_auth_header_validation(self):
         credentials = ("openvtt-test", "test-password")

@@ -96,6 +96,17 @@ If a Gemini API key becomes available, set `GEMINI_API_KEY` and use
 API and does not require a GCS staging bucket. With backend `auto`, an API key
 is preferred when present; otherwise open-vtt uses Vertex AI with ADC.
 
+### Use local files in the player
+
+Set `cloud-bucket.local` to `true` in `config.json` and set
+`cloud-bucket.localPath` to `media/test` to use the `test` subfolder under the
+server's media directory. Open-VTT looks for `media` beside the checkout first,
+then inside it. Restart the player after changing its configuration.
+
+The dropdowns list video and VTT files directly in the selected folder.
+Refresh the player after adding or removing a file. Everyone with player
+access can open the listed files. Cloud mode uses its configured file lists.
+
 ### Test large media
 
 Set the Vertex/ADC environment variables above and run:
