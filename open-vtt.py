@@ -25,6 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Optional, Tuple
 from urllib.parse import unquote, urlsplit
+from base64 import b64decode
 
 # =============================================================================
 # CONSTANTS & CONFIG
@@ -40,6 +41,8 @@ MEDIA_DIR_CANDIDATE = BASE_DIR.parent / "media"
 MEDIA_DIR = MEDIA_DIR_CANDIDATE if MEDIA_DIR_CANDIDATE.exists() else Path("media")
 
 CONFIG_FILE = BASE_DIR / "config.json"
+
+USERS = {}
 
 # Load config with defaults
 def load_config():
@@ -532,13 +535,39 @@ class OpenVTTHandler(http.server.SimpleHTTPRequestHandler):
         if include_body:
             self.wfile.write(payload)
 
+    def authenticate(self):
+        if USERS:
+            # only to auth if there are some users.
+            is_auth = False
+            
+            auth_header = self.headers.get("Authorization", "")
+            if auth_header:
+                parts = auth_header.split(':', 1)
+                if len(parts) == 2:
+                    user, passwd = parts
+                    if USERS.get(user, "") == passwd:
+                        is_auth = True
+            if not is_auth:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Restricted Area"')
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"401 Unauthorized")
+            return is_auth
+        return True
+
+
     def do_GET(self):
+        if not self.authenticate():
+            return
         if self._is_player_config_request():
             self._send_player_config(include_body=True)
             return
         super().do_GET()
 
     def do_HEAD(self):
+        if not self.authenticate():
+            return
         if self._is_player_config_request():
             self._send_player_config(include_body=False)
             return
@@ -1354,7 +1383,7 @@ Examples:
                         help="Run unit tests")
     parser.add_argument("--version", action="version",
                         version=f"{APP_NAME} {VERSION}")
-    
+    parser.add_argument("--userdb", help="User database file")
     args = parser.parse_args()
     
     # Default to serve if no command
@@ -1368,6 +1397,10 @@ Examples:
     elif args.convert:
         cmd_convert(args.convert, args.output_vtt)
     elif args.serve:
+        if args.userdb:
+            with open(args.userdb) as f:
+                user, passwd = f.readline().split(':', 1)
+                USERS[user] = passwd
         cmd_serve(args.port, args.host)
 
 
