@@ -377,6 +377,23 @@ class OpenVttServerTests(unittest.TestCase):
                     self.assertEqual(listed["vtt"], [])
                     self.assertEqual(open_vtt.resolve_player_path("/media/sample.mp4"), video)
 
+    def test_local_player_lists_and_serves_recognized_audio_and_video(self):
+        bucket = {"local": True, "localPath": "media/"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            open_vtt.CONFIG, {"cloud-bucket": bucket}
+        ), mock.patch.object(open_vtt, "MEDIA_DIR", Path(tmp)):
+            media_dir = Path(tmp)
+            playable = ["AMP Intro.M4A", "clip.mp3", "clip.mp4", "clip.wav"]
+            for name in playable + ["archive.wav.gz", "image.jpg", "notes.txt"]:
+                (media_dir / name).touch()
+
+            self.assertEqual(open_vtt.get_player_config()["cloud-bucket"]["video"], playable)
+            self.assertEqual(
+                open_vtt.resolve_player_path("/media/AMP%20Intro.M4A"),
+                media_dir / "AMP Intro.M4A",
+            )
+            self.assertIsNone(open_vtt.resolve_player_path("/media/archive.wav.gz"))
+
     def test_local_player_excludes_symlinks_and_missing_folders(self):
         bucket = {"local": True, "localPath": "../media/test"}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(

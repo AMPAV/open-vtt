@@ -103,7 +103,8 @@ Set `cloud-bucket.local` to `true` in `config.json` and set
 server's media directory. Open-VTT looks for `media` beside the checkout first,
 then inside it. Restart the player after changing its configuration.
 
-The dropdowns list video and VTT files directly in the selected folder.
+The dropdowns list recognized audio, video, and VTT files directly in the
+selected folder. Playback depends on the browser's format and codec support.
 Refresh the player after adding or removing a file. Everyone with player
 access can open the listed files. Cloud mode uses its configured file lists.
 
