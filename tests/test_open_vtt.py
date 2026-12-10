@@ -360,6 +360,23 @@ class OpenVttServerTests(unittest.TestCase):
                 open_vtt.resolve_player_path("/media/test/new.vtt"), test_dir / "new.vtt"
             )
 
+    def test_local_player_accepts_default_parent_relative_media_path(self):
+        bucket = {"local": True, "localPath": "../media", "video": [], "vtt": []}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            open_vtt.CONFIG, {"cloud-bucket": bucket}
+        ), mock.patch.object(open_vtt, "MEDIA_DIR", Path(tmp)):
+            video = Path(tmp) / "sample.mp4"
+            video.touch()
+
+            for local_path in ("../media", "media/", "/media"):
+                with self.subTest(local_path=local_path):
+                    bucket["localPath"] = local_path
+                    listed = open_vtt.get_player_config()["cloud-bucket"]
+                    self.assertEqual(listed["localPath"], "/media")
+                    self.assertEqual(listed["video"], ["sample.mp4"])
+                    self.assertEqual(listed["vtt"], [])
+                    self.assertEqual(open_vtt.resolve_player_path("/media/sample.mp4"), video)
+
     def test_local_player_excludes_symlinks_and_missing_folders(self):
         bucket = {"local": True, "localPath": "../media/test"}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(

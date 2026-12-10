@@ -538,7 +538,9 @@ def local_player_location(local_path, media_dir):
         url = urlsplit(urljoin("/", local_path or "/"))
         if url.scheme or url.netloc or url.query or url.fragment:
             return None
-        prefix = unquote(url.path).rstrip("/") + "/"
+        # urljoin can drop the leading slash for ../media at the site root.
+        prefix = "/" + unquote(url.path).lstrip("/")
+        prefix = prefix.rstrip("/") + "/"
         if prefix != "/" and not prefix.startswith("/media/"):
             return None
 
